@@ -73,6 +73,8 @@ declare module 'hydrooj' {
   export const ContestModel: {
     get(domainId: string, tid: any): Promise<any>;
     isOngoing(tdoc: any, tsdoc?: any): boolean;
+    isNotStarted(tdoc: any): boolean;
+    getStatus(domainId: string, tid: any, uid: number): Promise<any>;
     isDone(tdoc: any, tsdoc?: any): boolean;
   };
 

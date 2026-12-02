@@ -74,6 +74,7 @@ export function setHydroMode(mode: HydroMockMode): void {
 export const ProblemModel = {
   get: jest.fn(),
   addTestdata: jest.fn(),
+  canViewBy: jest.fn(() => true),
 };
 
 export const StorageModel = {
@@ -108,6 +109,8 @@ export const ContestModel = {
   get: jest.fn(),
   isOngoing: jest.fn(),
   isDone: jest.fn(),
+  isNotStarted: jest.fn(),
+  getStatus: jest.fn(),
 };
 
 export function definePlugin(options: any) {
