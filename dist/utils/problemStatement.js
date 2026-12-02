@@ -5,10 +5,10 @@ exports.resolveProblemContents = resolveProblemContents;
 /**
  * 题面读取兼容（HydroOJ 4.x / 5.x）
  *
- * Hydro 5 把题面迁到 `problem.statement` 集合，新建题目或保存题面时会把
+ * Hydro 5.1 起把题面迁到 `problem.statement` 集合，新建题目或保存题面时会把
  * `document.content` 写成空串；升级前未再编辑过的题目仍保留旧 `content`。
  * 因此只有 `content` 为空时才需要回退到 `ProblemModel.getStatements()`
- * （Hydro 5 才有该方法，Hydro 4 上保持原行为）。
+ * （Hydro 5.1 起才有该方法，Hydro 4 / 5.0 上保持原行为）。
  */
 const hydrooj_1 = require("hydrooj");
 /**

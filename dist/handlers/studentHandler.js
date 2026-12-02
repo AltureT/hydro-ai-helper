@@ -1545,8 +1545,9 @@ class ProblemStatusHandler extends hydrooj_1.Handler {
         }
         const userId = this.user._id;
         const domainId = (0, domainHelper_1.getDomainId)(this);
-        // 先获取题目文档，获取数字类型的 docId（RecordDoc.pid 是 number 类型）
-        const pdoc = await hydrooj_1.ProblemModel.get(domainId, problemId, ['docId']);
+        // 先获取题目文档，获取数字类型的 docId（RecordDoc.pid 是 number 类型）；
+        // 同时取出面板题目卡片需要的题号、标题，以及判断查看权限需要的字段
+        const pdoc = await hydrooj_1.ProblemModel.get(domainId, problemId, ['docId', 'pid', 'title', 'hidden', 'owner', 'maintainer']);
         if (!pdoc) {
             // 题目不存在时返回 hasAccepted: false
             this.response.body = { hasAccepted: false };
@@ -1568,14 +1569,46 @@ class ProblemStatusHandler extends hydrooj_1.Handler {
         const hasAccepted = !!acRecordDoc;
         const acCode = acRecordDoc?.code;
         const acLang = acRecordDoc?.lang;
+        // 题目卡片信息：只给能查看这道题的用户返回，避免通过猜题号拿到隐藏题的标题
+        const tid = this.request.query?.tid;
+        const problem = await canViewProblem(this, domainId, pdoc, tid)
+            ? { problemId: pdoc.pid || `P${pdoc.docId}`, title: pdoc.title }
+            : undefined;
         this.response.body = {
             hasAccepted,
             acCode, // 最近一次 AC 的代码
-            acLang // 代码语言
+            acLang, // 代码语言
+            problem,
         };
         this.response.type = 'application/json';
     }
 }
 exports.ProblemStatusHandler = ProblemStatusHandler;
+/**
+ * 当前用户能否查看这道题，规则与 Hydro 题目页（ProblemDetailHandler._prepare）一致：
+ * - 题库中：ProblemModel.canViewBy（需要查看题目权限；隐藏题仅作者、维护者或有隐藏题权限的人可见）；
+ * - 带 tid（比赛/作业中打开）：题目在该比赛/作业中、已开始，且用户已参加或已结束。
+ * 任何异常都按不可见处理。
+ */
+async function canViewProblem(handler, domainId, pdoc, tid) {
+    try {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        if (hydrooj_1.ProblemModel.canViewBy(pdoc, handler.user))
+            return true;
+        if (typeof tid !== 'string' || !mongo_1.ObjectId.isValid(tid))
+            return false;
+        const tdoc = await hydrooj_1.ContestModel.get(domainId, new mongo_1.ObjectId(tid));
+        if (!tdoc?.pids?.includes(pdoc.docId))
+            return false;
+        if (hydrooj_1.ContestModel.isNotStarted(tdoc))
+            return false;
+        const tsdoc = await hydrooj_1.ContestModel.getStatus(domainId, tdoc.docId, handler.user._id);
+        return hydrooj_1.ContestModel.isDone(tdoc, tsdoc) || !!(tsdoc?.attend && tsdoc.startAt);
+    }
+    catch (err) {
+        console.warn('[ProblemStatusHandler] 题目查看权限检查失败:', err instanceof Error ? err.message : String(err));
+        return false;
+    }
+}
 exports.ProblemStatusHandlerPriv = hydrooj_1.PRIV.PRIV_USER_PROFILE;
 //# sourceMappingURL=studentHandler.js.map
