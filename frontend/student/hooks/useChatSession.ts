@@ -18,6 +18,7 @@ import {
   BASE_QUESTION_TYPES,
   type ChatApiErrorPayload,
   type ProblemInfo,
+  toProblemInfo,
 } from '../types';
 import type { QuotaSnapshotView } from '../quotaView';
 
@@ -148,21 +149,33 @@ export function useChatSession({ problemId, onQuota, onQuotaBlocked, onSafetyEve
     }
   };
 
+  // 题目状态与题目卡片信息都由后端提供（题号、标题来自数据库，不再读取页面 DOM）
   const fetchSubmissionStatus = useCallback(async () => {
     if (!problemId) return;
     try {
-      const response = await fetch(buildApiUrl(`/ai-helper/problem-status/${problemId}`), {
+      const tid = new URLSearchParams(window.location.search).get('tid');
+      const query = tid ? `?tid=${encodeURIComponent(tid)}` : '';
+      const response = await fetch(buildApiUrl(`/ai-helper/problem-status/${problemId}${query}`), {
         credentials: 'include',
       });
-      if (response.ok) {
-        const data = await response.json();
-        dispatch({ type: 'SET_HAS_ACCEPTED', payload: data.hasAccepted });
-        if (data.acCode) {
-          dispatch({ type: 'SET_AC_CODE', payload: data.acCode });
-        }
+      if (!response.ok) {
+        dispatch({ type: 'SET_PROBLEM_INFO_ERROR', payload: i18n('ai_helper_student_err_read_problem') });
+        return;
+      }
+      const data = await response.json();
+      dispatch({ type: 'SET_HAS_ACCEPTED', payload: data.hasAccepted });
+      if (data.acCode) {
+        dispatch({ type: 'SET_AC_CODE', payload: data.acCode });
+      }
+      const problemInfo: ProblemInfo | null = toProblemInfo(data);
+      if (problemInfo) {
+        dispatch({ type: 'SET_PROBLEM_INFO', payload: problemInfo });
+      } else {
+        dispatch({ type: 'SET_PROBLEM_INFO_ERROR', payload: i18n('ai_helper_student_err_read_problem') });
       }
     } catch (error) {
       console.error('Failed to fetch submission status:', error);
+      dispatch({ type: 'SET_PROBLEM_INFO_ERROR', payload: i18n('ai_helper_student_err_read_problem_failed') });
     }
   }, [problemId]);
 
@@ -221,8 +234,8 @@ export function useChatSession({ problemId, onQuota, onQuotaBlocked, onSafetyEve
     const clientTimeout = setTimeout(() => { clientTimedOut = true; ac.abort(); }, 600_000);
 
     try {
+      // 题面由后端从数据库读取；标题仅在后端读不到时作为备用
       const finalProblemTitle = state.problemInfo?.title || state.manualTitle || undefined;
-      const finalProblemContent = state.problemInfo?.content || undefined;
 
       const currentTid = new URLSearchParams(window.location.search).get('tid') || undefined;
       const supportsStream = typeof ReadableStream !== 'undefined';
@@ -240,7 +253,6 @@ export function useChatSession({ problemId, onQuota, onQuotaBlocked, onSafetyEve
           body: JSON.stringify({
             problemId,
             problemTitle: finalProblemTitle,
-            problemContent: finalProblemContent,
             questionType: effectiveQuestionType,
             userThinking: savedUserThinking,
             includeCode,
@@ -506,33 +518,6 @@ export function useChatSession({ problemId, onQuota, onQuotaBlocked, onSafetyEve
       }
     }
   }, [includeCode]);
-
-  // Read problem info from DOM
-  useEffect(() => {
-    try {
-      const titleElement = document.querySelector('.section__title');
-      const title = titleElement?.textContent?.trim() || '';
-
-      const match = window.location.pathname.match(/\/p\/([A-Z0-9]+)/i);
-      const problemIdFromUrl = match ? match[1] : problemId;
-
-      const descElement = document.querySelector('.section__body.typo[data-fragment-id="problem-description"]');
-      const fullText = descElement?.textContent?.trim() || '';
-      const content = fullText.substring(0, 500) + (fullText.length > 500 ? '...' : '');
-
-      if (title && content) {
-        dispatch({
-          type: 'SET_PROBLEM_INFO',
-          payload: { title, problemId: problemIdFromUrl, content },
-        });
-      } else {
-        dispatch({ type: 'SET_PROBLEM_INFO_ERROR', payload: i18n('ai_helper_student_err_read_problem') });
-      }
-    } catch (err) {
-      console.error('[AI Helper] Failed to read problem info:', err);
-      dispatch({ type: 'SET_PROBLEM_INFO_ERROR', payload: i18n('ai_helper_student_err_read_problem_failed') });
-    }
-  }, [problemId]);
 
   // Cleanup abort controller on unmount
   useEffect(() => () => { abortControllerRef.current?.abort(); }, []);

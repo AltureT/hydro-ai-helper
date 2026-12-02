@@ -18,10 +18,18 @@ export const BASE_QUESTION_TYPES = [
   { value: 'debug', label: 'ai_helper_student_qt_debug', description: 'ai_helper_student_qtd_debug' },
 ];
 
+/** 题目卡片信息，由后端 /ai-helper/problem-status 返回 */
 export interface ProblemInfo {
   title: string;
   problemId: string;
-  content: string;
+}
+
+/** 从 problem-status 响应中取出题目卡片信息；没有权限或字段不完整时返回 null */
+export function toProblemInfo(data: unknown): ProblemInfo | null {
+  const problem = (data as { problem?: unknown } | null)?.problem as Partial<ProblemInfo> | undefined;
+  if (!problem || typeof problem.title !== 'string' || !problem.title.trim()) return null;
+  if (typeof problem.problemId !== 'string' || !problem.problemId) return null;
+  return { problemId: problem.problemId, title: problem.title };
 }
 
 export interface ChatApiErrorPayload {

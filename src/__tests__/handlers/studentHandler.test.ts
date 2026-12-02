@@ -1162,6 +1162,118 @@ describe('ProblemStatusHandler', () => {
     expect(handler.response.body.acLang).toBe('python3');
   });
 
+  describe('problem card info', () => {
+    const TID = new ObjectId().toHexString();
+
+    afterEach(() => {
+      // 本组修改过的 mock 实现不能泄漏到后面的用例
+      (ProblemModel.canViewBy as jest.Mock).mockReset().mockReturnValue(true);
+      for (const fn of [ContestModel.get, ContestModel.isNotStarted, ContestModel.getStatus, ContestModel.isDone]) {
+        (fn as jest.Mock).mockReset();
+      }
+    });
+
+    function mockNoAc() {
+      (db.collection as jest.Mock).mockReturnValue({ findOne: jest.fn().mockResolvedValue(null) });
+      jest.spyOn(console, 'log').mockImplementation();
+    }
+
+    it('returns the display pid and title for a viewable problem', async () => {
+      const handler = createStatusHandler();
+      (ProblemModel.get as jest.Mock).mockResolvedValue({ docId: 1001, pid: 'A+B', title: '两数之和' });
+      (ProblemModel.canViewBy as jest.Mock).mockReturnValue(true);
+      mockNoAc();
+
+      await handler.get({ problemId: 'A+B' });
+
+      expect(ProblemModel.get).toHaveBeenCalledWith('test-domain', 'A+B', expect.arrayContaining(['docId', 'pid', 'title', 'hidden', 'owner', 'maintainer']));
+      expect(handler.response.body).toEqual(expect.objectContaining({
+        hasAccepted: false,
+        problem: { problemId: 'A+B', title: '两数之和' },
+      }));
+    });
+
+    it('falls back to P{docId} when the problem has no pid', async () => {
+      const handler = createStatusHandler();
+      (ProblemModel.get as jest.Mock).mockResolvedValue({ docId: 1001, title: 'Hello' });
+      (ProblemModel.canViewBy as jest.Mock).mockReturnValue(true);
+      mockNoAc();
+
+      await handler.get({ problemId: '1001' });
+
+      expect(handler.response.body.problem).toEqual({ problemId: 'P1001', title: 'Hello' });
+    });
+
+    it('omits the title of a hidden problem the user cannot view', async () => {
+      const handler = createStatusHandler();
+      (ProblemModel.get as jest.Mock).mockResolvedValue({ docId: 1001, title: 'Secret', hidden: true });
+      (ProblemModel.canViewBy as jest.Mock).mockReturnValue(false);
+      mockNoAc();
+
+      await handler.get({ problemId: 'P1001' });
+
+      expect(handler.response.body.problem).toBeUndefined();
+      expect(handler.response.body.hasAccepted).toBe(false);
+      expect(ContestModel.get).not.toHaveBeenCalled();
+    });
+
+    it('shows a hidden problem opened from a homework the user has joined', async () => {
+      const handler = createStatusHandler();
+      handler.request.query = { tid: TID };
+      (ProblemModel.get as jest.Mock).mockResolvedValue({ docId: 1001, title: 'Homework', hidden: true });
+      (ProblemModel.canViewBy as jest.Mock).mockReturnValue(false);
+      (ContestModel.get as jest.Mock).mockResolvedValue({ docId: new ObjectId(TID), pids: [1001] });
+      (ContestModel.isNotStarted as jest.Mock).mockReturnValue(false);
+      (ContestModel.getStatus as jest.Mock).mockResolvedValue({ attend: 1, startAt: new Date() });
+      (ContestModel.isDone as jest.Mock).mockReturnValue(false);
+      mockNoAc();
+
+      await handler.get({ problemId: 'P1001' });
+
+      expect(ContestModel.getStatus).toHaveBeenCalledWith('test-domain', expect.any(ObjectId), 42);
+      expect(handler.response.body.problem).toEqual({ problemId: 'P1001', title: 'Homework' });
+    });
+
+    it.each([
+      ['the problem is not in the contest', { pids: [2002] }, false, { attend: 1, startAt: new Date() }],
+      ['the contest has not started', { pids: [1001] }, true, { attend: 1, startAt: new Date() }],
+      ['the user has not joined an unfinished contest', { pids: [1001] }, false, null],
+    ])('hides a hidden problem when %s', async (_label, tdoc, notStarted, tsdoc) => {
+      const handler = createStatusHandler();
+      handler.request.query = { tid: TID };
+      (ProblemModel.get as jest.Mock).mockResolvedValue({ docId: 1001, title: 'Secret', hidden: true });
+      (ProblemModel.canViewBy as jest.Mock).mockReturnValue(false);
+      (ContestModel.get as jest.Mock).mockResolvedValue({ docId: new ObjectId(TID), ...tdoc });
+      (ContestModel.isNotStarted as jest.Mock).mockReturnValue(notStarted);
+      (ContestModel.getStatus as jest.Mock).mockResolvedValue(tsdoc);
+      (ContestModel.isDone as jest.Mock).mockReturnValue(false);
+      mockNoAc();
+
+      await handler.get({ problemId: 'P1001' });
+
+      expect(handler.response.body.problem).toBeUndefined();
+    });
+
+    it('treats an invalid tid or a failing contest lookup as not viewable', async () => {
+      (ProblemModel.get as jest.Mock).mockResolvedValue({ docId: 1001, title: 'Secret', hidden: true });
+      (ProblemModel.canViewBy as jest.Mock).mockReturnValue(false);
+      mockNoAc();
+      jest.spyOn(console, 'warn').mockImplementation();
+
+      const invalid = createStatusHandler();
+      invalid.request.query = { tid: 'not-an-id' };
+      await invalid.get({ problemId: 'P1001' });
+      expect(invalid.response.body.problem).toBeUndefined();
+      expect(ContestModel.get).not.toHaveBeenCalled();
+
+      (ContestModel.get as jest.Mock).mockRejectedValue(new Error('ContestNotFoundError'));
+      const failing = createStatusHandler();
+      failing.request.query = { tid: TID };
+      await failing.get({ problemId: 'P1001' });
+      expect(failing.response.body.problem).toBeUndefined();
+    });
+  });
+
   it('should reject invalid problemId', async () => {
     const handler = createStatusHandler();
 
