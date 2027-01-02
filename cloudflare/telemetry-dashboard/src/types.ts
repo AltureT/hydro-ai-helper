@@ -1,6 +1,9 @@
 export interface Overview {
   instances: number;
   active_instances?: number;
+  pending_instances?: number;
+  engaged_instances?: number;
+  suspected_batch_instances?: number;
   stale_instances?: number;
   one_shot_instances?: number;
   legacy_shared_ids?: number;
@@ -35,10 +38,11 @@ export interface Instance {
   degraded_features?: number;
   status?: InstanceStatus;
   legacy_shared?: boolean;
+  batch_size?: number;
 }
 
-export type InstanceStatus = 'active' | 'stale' | 'one_shot';
-export type InstanceStatusFilter = InstanceStatus | 'all';
+export type InstanceStatus = 'active' | 'pending' | 'stale' | 'one_shot';
+export type InstanceStatusFilter = InstanceStatus | 'engaged' | 'batch' | 'all';
 
 export interface VersionDistribution {
   version: string;
@@ -53,6 +57,10 @@ export interface InstancesResponse {
   status?: InstanceStatusFilter;
   status_counts?: Record<InstanceStatus, number>;
   alive_hours?: number;
+  engaged_instances?: number;
+  suspected_batch_instances?: number;
+  batch_window_hours?: number;
+  batch_min_ids?: number;
   version_distribution: VersionDistribution[];
 }
 

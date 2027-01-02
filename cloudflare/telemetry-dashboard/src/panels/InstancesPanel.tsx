@@ -1,6 +1,6 @@
 import { useState, useEffect } from 'react';
 import { getInstances } from '../api';
-import type { Instance, InstanceStatus, InstanceStatusFilter, VersionDistribution } from '../types';
+import type { Instance, InstancesResponse, InstanceStatusFilter } from '../types';
 
 const PAGE_SIZE = 25;
 
@@ -12,14 +12,18 @@ function timeAgo(iso: string): string {
   return `${Math.floor(hours / 24)}d 前`;
 }
 
-const STATUS_TABS: { key: InstanceStatusFilter; label: string; hint: string }[] = [
-  { key: 'active', label: '在线', hint: '最近仍有心跳的实例' },
-  { key: 'stale', label: '已停报', hint: '曾正常上报但已停止；重置数据库的站点会以新 ID 继续上报，旧 ID 留在这里' },
-  { key: 'one_shot', label: '仅安装', hint: '只在安装后一天内上报过：试装、临时容器或被重置的数据库' },
-  { key: 'all', label: '全部', hint: '90 天内上报过的所有实例 ID' },
+const STATUS_TABS: { key: InstanceStatusFilter; label: string }[] = [
+  { key: 'active', label: '在线' },
+  { key: 'pending', label: '待确认' },
+  { key: 'stale', label: '已停报' },
+  { key: 'one_shot', label: '仅安装' },
+  { key: 'all', label: '全部' },
+  { key: 'engaged', label: '活跃（7天）' },
+  { key: 'batch', label: '疑似批量安装' },
 ];
 
 function healthBadge(instance: Instance): { text: string; bg: string; color: string } {
+  if (instance.status === 'pending') return { text: '待确认', bg: '#eff6ff', color: '#1d4ed8' };
   if (instance.status === 'one_shot') return { text: '仅安装', bg: '#f3f4f6', color: '#6b7280' };
   if (instance.status === 'stale') return { text: '已停报', bg: '#f3f4f6', color: '#6b7280' };
   const daysSinceReport = (Date.now() - new Date(instance.last_report_at).getTime()) / 86400000;
@@ -30,40 +34,45 @@ function healthBadge(instance: Instance): { text: string; bg: string; color: str
 }
 
 export function InstancesPanel() {
-  const [data, setData] = useState<Instance[]>([]);
-  const [versions, setVersions] = useState<VersionDistribution[]>([]);
-  const [total, setTotal] = useState(0);
+  const [result, setResult] = useState<InstancesResponse | null>(null);
   const [offset, setOffset] = useState(0);
   const [status, setStatus] = useState<InstanceStatusFilter>('active');
-  const [statusCounts, setStatusCounts] = useState<Record<InstanceStatus, number> | null>(null);
-  const [aliveHours, setAliveHours] = useState(72);
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
+    let current = true;
     setLoading(true);
+    setError('');
     getInstances(PAGE_SIZE, offset, status)
-      .then(r => {
-        setData(r.instances);
-        setVersions(r.version_distribution || []);
-        setTotal(r.total ?? r.instances.length);
-        setStatusCounts(r.status_counts ?? null);
-        if (r.alive_hours) setAliveHours(r.alive_hours);
-      })
-      .catch(e => setError(e.message))
-      .finally(() => setLoading(false));
+      .then(r => { if (current) setResult(r); })
+      .catch(e => { if (current) setError(e.message); })
+      .finally(() => { if (current) setLoading(false); });
+    return () => { current = false; };
   }, [offset, status]);
 
+  if (error) return <p style={{ color: '#ef4444' }}>加载失败：{error}</p>;
+  if (loading || !result) return <p style={{ color: '#6b7280' }}>加载中...</p>;
+
+  const { instances: data, version_distribution: versions, total, status_counts: counts,
+    alive_hours: hours = 72, batch_window_hours: batchHours, batch_min_ids: minIds } = result;
   const countFor = (key: InstanceStatusFilter) => {
-    if (!statusCounts) return null;
-    if (key === 'all') return statusCounts.active + statusCounts.stale + statusCounts.one_shot;
-    return statusCounts[key];
+    if (key === 'engaged') return result.engaged_instances;
+    if (key === 'batch') return result.suspected_batch_instances;
+    if (!counts) return null;
+    if (key === 'all') return counts.active + (counts.pending ?? 0) + counts.stale + counts.one_shot;
+    return counts[key];
+  };
+  const hints = {
+    active: `最近 ${hours} 小时内收到过心跳。仅上报安装的实例暂不计入在线。`,
+    pending: `安装未超过 ${hours} 小时，正在等待首次心跳。`,
+    stale: `曾收到过心跳，最近 ${hours} 小时没有心跳。`,
+    one_shot: `安装已超过 ${hours} 小时，仍未收到心跳。`,
+    all: '近 90 天内上报过的全部实例 ID。重置数据库可能让同一站点产生新的 ID。',
+    engaged: '在线实例中，近 7 天有活跃用户的实例。',
+    batch: `同地区、同插件版本、同操作系统和 Node.js 版本，连续 ${batchHours} 小时内至少 ${minIds} 个 ID 安装。仅作标记，收到心跳后照常计入在线。`,
   };
   const activeTab = STATUS_TABS.find(t => t.key === status)!;
-
-  if (loading) return <p style={{ color: '#6b7280' }}>加载中...</p>;
-  if (error) return <p style={{ color: '#ef4444' }}>加载失败: {error}</p>;
-
   const pageStart = total === 0 ? 0 : offset + 1;
   const pageEnd = Math.min(offset + data.length, total);
 
@@ -92,6 +101,7 @@ export function InstancesPanel() {
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 8 }}>
           {STATUS_TABS.map(tab => {
             const n = countFor(tab.key);
+            if (n == null && ['pending', 'engaged', 'batch'].includes(tab.key)) return null;
             const selected = tab.key === status;
             return (
               <button
@@ -100,6 +110,7 @@ export function InstancesPanel() {
                 onClick={() => { setStatus(tab.key); setOffset(0); }}
                 style={{
                   ...pagerButtonStyle,
+                  marginLeft: tab.key === 'engaged' ? 'auto' : 0,
                   background: selected ? '#eff6ff' : '#fff',
                   borderColor: selected ? '#2563eb' : '#d1d5db',
                   color: selected ? '#2563eb' : '#374151',
@@ -112,8 +123,7 @@ export function InstancesPanel() {
           })}
         </div>
         <p style={{ margin: '0 0 12px', fontSize: '12px', color: '#6b7280' }}>
-          {status === 'active' ? `最近 ${aliveHours} 小时内上报过的实例。` : activeTab.hint + '。'}
-          实例 ID 存在各站点的 MongoDB 里，重置数据库后会换新 ID，所以「已停报」「仅安装」里可能有同一站点的旧 ID。
+          {hints[status]}
         </p>
         <div style={{ overflowX: 'auto' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
@@ -125,12 +135,21 @@ export function InstancesPanel() {
               </tr>
             </thead>
             <tbody>
+              {!data.length && <tr><td colSpan={10} style={{ padding: 28, textAlign: 'center', color: '#6b7280' }}>暂无符合条件的实例</td></tr>}
               {data.map(inst => {
                 const badge = healthBadge(inst);
                 return (
                   <tr key={inst.instance_id} style={{ borderBottom: '1px solid #f3f4f6' }}>
                     <td style={cellStyle}>
                       <code style={{ fontSize: '12px' }}>...{inst.instance_id.slice(-8)}</code>
+                      {!!inst.batch_size && (
+                        <div style={{ marginTop: 4 }}>
+                          <span title={`${batchHours} 小时内最多 ${inst.batch_size} 个相同环境的 ID · ${inst.os_platform} · Node.js ${inst.node_version}`}
+                            style={{ padding: '2px 6px', borderRadius: 6, fontSize: 11, background: '#fef3c7', color: '#92400e', whiteSpace: 'nowrap' }}>
+                            疑似批量安装 · {inst.batch_size}
+                          </span>
+                        </div>
+                      )}
                       {inst.legacy_shared && (
                         <span
                           title="v2.0.6 之前的插件用 sha256('unknown:'+数据库名) 当实例 ID，所有旧版站点共用这一行，数据被最后上报的站点覆盖，安装时间属于最早上报的站点"
@@ -160,6 +179,11 @@ export function InstancesPanel() {
                     </td>
                     <td style={cellStyle}>
                       {inst.installed_at ? new Date(inst.installed_at).toLocaleDateString() : '—'}
+                      {!!inst.batch_size && inst.installed_at && (
+                        <div style={{ color: '#6b7280', fontSize: 12, fontVariantNumeric: 'tabular-nums' }}>
+                          {new Date(inst.installed_at).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' })}.{new Date(inst.installed_at).getMilliseconds().toString().padStart(3, '0')}
+                        </div>
+                      )}
                     </td>
                     <td style={cellStyle}>{timeAgo(inst.last_report_at)}</td>
                     <td style={cellStyle}>
