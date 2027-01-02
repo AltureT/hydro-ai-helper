@@ -16,7 +16,12 @@ import {
 import {
   ALIVE_HOURS,
   aliveCutoffIso,
-  instanceStatusSql,
+  BATCH_HOURS,
+  BATCH_MIN_IDS,
+  INSTANCE_CTE,
+  INSTANCE_STATUSES,
+  INSTANCE_COUNTS,
+  instanceWindow,
   legacySharedIdSql,
   parseStatusFilter,
 } from './instanceStatus.mjs';
@@ -1357,7 +1362,8 @@ async function handleBadgeActive(env, request) {
     if (w === '30' || w === '90') window = w;
   } catch { /* default 7 */ }
   const column = window === '30' ? 'active_users_30d' : window === '90' ? 'active_users_90d' : 'active_users_7d';
-  const row = await env.DB.prepare(`SELECT COALESCE(SUM(${column}), 0) AS total FROM plugin_stats`).first();
+  const row = await env.DB.prepare(`SELECT COALESCE(SUM(${column}), 0) AS total FROM plugin_stats
+     WHERE event = 'heartbeat' AND last_report_at >= ?`).bind(aliveCutoffIso()).first();
   const total = row ? readFiniteNumber(row.total) : 0;
   console.info('[badge-active] window', window, 'total', total);
   return badge({ label: `active users (${window}d)`, message: formatCount(total), color: 'green' });
@@ -1594,44 +1600,33 @@ async function handleDashboardOverview(request, env) {
     return json({ success: false, error: 'Unauthorized' }, { status: 401 });
   }
 
-  const cutoff90d = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
-  // API 请求统计和延迟桶都是实例上报的“最近 24h 快照”。只纳入仍有心跳的
-  // 实例（ALIVE_HOURS 内上报过），避免把已离线实例的旧快照混进当前健康度。
-  const healthFreshnessHours = ALIVE_HOURS;
-  const cutoffFresh = aliveCutoffIso();
-  // 活跃用户只累加仍在上报的实例：已停报实例（含重装后留下的旧 ID）的
-  // active_users_* 是停报那天的快照，累加会虚高。累计对话数仍按 90 天窗口。
-  const activityRow = await env.DB.prepare(
-    `SELECT COUNT(*) AS instance_count,
-            COALESCE(SUM(CASE WHEN last_report_at >= ? THEN 1 ELSE 0 END), 0) AS active_instances,
-            COALESCE(SUM(CASE WHEN ${instanceStatusSql()} = 'stale' THEN 1 ELSE 0 END), 0) AS stale_instances,
-            COALESCE(SUM(CASE WHEN ${instanceStatusSql()} = 'one_shot' THEN 1 ELSE 0 END), 0) AS one_shot_instances,
-            COALESCE(SUM(CASE WHEN ${legacySharedIdSql()} THEN 1 ELSE 0 END), 0) AS legacy_shared_ids,
-            COALESCE(SUM(CASE WHEN last_report_at >= ? THEN active_users_7d ELSE 0 END), 0) AS active_users_7d,
-            COALESCE(SUM(CASE WHEN last_report_at >= ? THEN active_users_30d ELSE 0 END), 0) AS active_users_30d,
-            COALESCE(SUM(CASE WHEN last_report_at >= ? THEN active_users_90d ELSE 0 END), 0) AS active_users_90d,
-            COALESCE(SUM(total_conversations), 0) AS total_conversations
-     FROM plugin_stats
-     WHERE last_report_at >= ?`,
-  ).bind(cutoffFresh, cutoffFresh, cutoffFresh, cutoffFresh, cutoffFresh, cutoffFresh, cutoff90d).first();
-  const healthRow = await env.DB.prepare(
-    `SELECT COUNT(*) AS reporting_instances,
-            COALESCE(SUM(api_failure_count_24h), 0) AS failures,
-            COALESCE(SUM(api_success_count_24h), 0) AS successes
-     FROM plugin_stats
-     WHERE last_report_at >= ?`,
-  ).bind(cutoffFresh).first();
-
-  const totalRequests = (healthRow?.successes || 0) + (healthRow?.failures || 0);
+  // One snapshot for the counters and latency buckets. Keep historical totals
+  // independent of heartbeat status and the advisory batch flag.
+  const window = instanceWindow();
+  const [summary, latRows] = await env.DB.batch([
+    env.DB.prepare(
+      `${INSTANCE_CTE}
+       SELECT ${INSTANCE_COUNTS},
+              COUNT(*) FILTER (WHERE ${legacySharedIdSql('classified')}) AS legacy_shared_ids,
+              SUM(active_users_7d) FILTER (WHERE status = 'active') AS active_users_7d,
+              SUM(active_users_30d) FILTER (WHERE status = 'active') AS active_users_30d,
+              SUM(active_users_90d) FILTER (WHERE status = 'active') AS active_users_90d,
+              SUM(api_failure_count_24h) FILTER (WHERE status = 'active') AS failures,
+              SUM(api_success_count_24h) FILTER (WHERE status = 'active') AS successes,
+              SUM(total_conversations) AS total_conversations
+       FROM classified`,
+    ).bind(...window),
+    env.DB.prepare(
+      `SELECT latency_buckets FROM plugin_stats
+       WHERE event = 'heartbeat' AND last_report_at >= ? AND latency_buckets IS NOT NULL`,
+    ).bind(window[0]),
+  ]);
+  const activityRow = summary.results[0];
+  const totalRequests = (activityRow.successes || 0) + (activityRow.failures || 0);
   const errorRate = totalRequests > 0
-    ? ((healthRow?.failures || 0) / totalRequests * 100).toFixed(2)
+    ? ((activityRow.failures || 0) / totalRequests * 100).toFixed(2)
     : '0.00';
 
-  // Merge per-instance latency histograms and interpolate global percentiles.
-  const latRows = await env.DB.prepare(
-    `SELECT latency_buckets FROM plugin_stats
-     WHERE last_report_at >= ? AND latency_buckets IS NOT NULL`,
-  ).bind(cutoffFresh).all();
   const merged = {};
   for (const r of (latRows?.results || [])) {
     let buckets;
@@ -1649,7 +1644,10 @@ async function handleDashboardOverview(request, env) {
     stale_instances: activityRow?.stale_instances || 0,
     one_shot_instances: activityRow?.one_shot_instances || 0,
     legacy_shared_ids: activityRow?.legacy_shared_ids || 0,
-    reporting_instances: healthRow?.reporting_instances || 0,
+    reporting_instances: activityRow.active_instances,
+    pending_instances: activityRow.pending_instances,
+    engaged_instances: activityRow.engaged_instances,
+    suspected_batch_instances: activityRow.suspected_batch_instances,
     active_users_7d: activityRow?.active_users_7d || 0,
     active_users_30d: activityRow?.active_users_30d || 0,
     active_users_90d: activityRow?.active_users_90d || 0,
@@ -1659,7 +1657,7 @@ async function handleDashboardOverview(request, env) {
     latency_p95_ms: percentileFromBuckets(merged, 0.95),
     latency_p99_ms: percentileFromBuckets(merged, 0.99),
     api_metric_window_hours: 24,
-    health_freshness_hours: healthFreshnessHours,
+    health_freshness_hours: ALIVE_HOURS,
   });
 }
 
@@ -1704,15 +1702,14 @@ async function handleDashboardInstances(request, env) {
 
   const status = parseStatusFilter(url.searchParams.get('status'));
 
-  const cutoff90d = new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString();
-  const cutoffFresh = aliveCutoffIso();
-  // 状态筛选：active = ALIVE_HOURS 内上报；one_shot = 只在安装后一天内报过；
-  // stale = 曾正常上报但已停报（常见于重置数据库后以新 ID 继续上报的站点）
-  const statusFilter = status === 'all' ? '' : ` AND ${instanceStatusSql('ps')} = ?`;
-  const statusBinds = status === 'all' ? [] : [cutoffFresh, status];
-  const [rows, totalRows, versionRows, statusRows] = await env.DB.batch([
+  const window = instanceWindow();
+  const args = INSTANCE_STATUSES.includes(status) ? [status] : [];
+  const filter = { all: '', batch: 'WHERE ps.batch_size > 0', engaged: 'WHERE ps.engaged' }[status]
+    ?? 'WHERE ps.status = ?';
+  const [rows, versionRows, statusRows] = await env.DB.batch([
     env.DB.prepare(
-      `SELECT ps.instance_id, ps.version, ps.active_users_7d, ps.active_users_30d,
+      `${INSTANCE_CTE}
+       SELECT ps.instance_id, ps.version, ps.active_users_7d, ps.active_users_30d,
               ps.active_users_90d, ps.total_conversations, ps.error_count_24h,
               ps.api_failure_count_24h, ps.last_report_at, ps.installed_at,
               ps.node_version, ps.os_platform, ps.geo_country, ps.geo_region,
@@ -1723,39 +1720,36 @@ async function handleDashboardInstances(request, env) {
                   AND pfs.attempts >= 10
                   AND (pfs.successes * 1.0 / pfs.attempts) < 0.8
               ), 0) AS degraded_features,
-              ${instanceStatusSql('ps')} AS status,
-              ${legacySharedIdSql('ps')} AS legacy_shared
-       FROM plugin_stats ps
-       WHERE ps.last_report_at >= ?${statusFilter}
-       ORDER BY ps.last_report_at DESC LIMIT ? OFFSET ?`,
-    ).bind(cutoffFresh, cutoffFresh, cutoff90d, ...statusBinds, limit, offset),
+              ps.status, ps.batch_size, ${legacySharedIdSql('ps')} AS legacy_shared
+       FROM classified ps ${filter}
+       ORDER BY ps.last_report_at DESC, ps.instance_id LIMIT ? OFFSET ?`,
+    ).bind(...window, window[0], ...args, limit, offset),
     env.DB.prepare(
-      `SELECT COUNT(*) AS total FROM plugin_stats ps WHERE ps.last_report_at >= ?${statusFilter}`,
-    ).bind(cutoff90d, ...statusBinds),
-    env.DB.prepare(
-      `SELECT ps.version, COUNT(*) AS count
-       FROM plugin_stats ps WHERE ps.last_report_at >= ?${statusFilter}
+      `${INSTANCE_CTE}
+       SELECT ps.version, COUNT(*) AS count FROM classified ps ${filter}
        GROUP BY ps.version ORDER BY count DESC, ps.version DESC`,
-    ).bind(cutoff90d, ...statusBinds),
-    env.DB.prepare(
-      `SELECT ${instanceStatusSql('ps')} AS status, COUNT(*) AS count
-       FROM plugin_stats ps WHERE ps.last_report_at >= ?
-       GROUP BY 1`,
-    ).bind(cutoffFresh, cutoff90d),
+    ).bind(...window, ...args),
+    env.DB.prepare(`${INSTANCE_CTE} SELECT ${INSTANCE_COUNTS} FROM classified`).bind(...window),
   ]);
-
-  const statusCounts = { active: 0, stale: 0, one_shot: 0 };
-  for (const r of statusRows?.results || []) {
-    if (r.status in statusCounts) statusCounts[r.status] = r.count;
-  }
+  const counts = statusRows.results[0];
+  const statusCounts = {
+    active: counts.active_instances,
+    pending: counts.pending_instances,
+    stale: counts.stale_instances,
+    one_shot: counts.one_shot_instances,
+  };
 
   return json({
     instances: (rows?.results || []).map((r) => ({ ...r, legacy_shared: !!r.legacy_shared })),
-    total: totalRows?.results?.[0]?.total || 0,
+    total: versionRows.results.reduce((sum, row) => sum + row.count, 0),
     limit,
     offset,
     status,
     status_counts: statusCounts,
+    engaged_instances: counts.engaged_instances,
+    suspected_batch_instances: counts.suspected_batch_instances,
+    batch_window_hours: BATCH_HOURS,
+    batch_min_ids: BATCH_MIN_IDS,
     alive_hours: ALIVE_HOURS,
     version_distribution: versionRows?.results || [],
   });
@@ -1840,11 +1834,14 @@ async function handleDashboardFeatureHealth(request, env) {
             SUM(CASE WHEN attempts > 0 AND successes = 0 THEN 1 ELSE 0 END) AS broken_instances,
             COUNT(*) AS reporting_instances,
             MAX(last_success_at) AS last_success_at
-     FROM plugin_feature_stats
-     WHERE report_at >= ?
+     FROM plugin_feature_stats f
+     WHERE f.report_at >= ? AND EXISTS (
+       SELECT 1 FROM plugin_stats ps WHERE ps.instance_id = f.instance_id
+         AND ps.event = 'heartbeat' AND ps.last_report_at >= ?
+     )
      GROUP BY feature
      ORDER BY feature`,
-  ).bind(cutoffFresh).all();
+  ).bind(cutoffFresh, cutoffFresh).all();
 
   // 按日累计用量（可选 ?days=N，默认 30，0=全部保留期）：回答
   // "各功能累计发生了多少次"（测试数据生成/对话/教学分析/学生报告等）

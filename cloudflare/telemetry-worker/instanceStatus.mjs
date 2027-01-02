@@ -1,34 +1,12 @@
-// Instance liveness classification shared by the dashboard endpoints.
-//
-// One plugin install = one random UUID kept in that site's MongoDB. A site
-// that resets its database (fresh container without a volume, dropped DB)
-// reports under a new UUID, and the old row stays in plugin_stats until the
-// 90-day cleanup. Counting every row from the last 90 days therefore counts
-// reinstalls and one-off trial installs as separate live deployments, and
-// summing their frozen "active users" snapshots inflates the totals.
-
-// Plugins up to v3.3.0 effectively heartbeat every 48h (a timer bug skipped
-// every other report), so "alive" needs headroom beyond 48h.
+// The snapshot stores the latest event, not a heartbeat history. Only an
+// explicit heartbeat proves liveness. Old clients can take 48h between them.
 export const ALIVE_HOURS = 72;
+export const BATCH_HOURS = 4;
+export const BATCH_MIN_IDS = 5;
+export const INSTANCE_STATUSES = ['active', 'pending', 'stale', 'one_shot'];
 
-// A row whose last report came within this long of its install time never
-// produced a regular heartbeat: a trial install, a container that was thrown
-// away, or a database that was reset (the site lives on under a new ID).
-export const ONE_SHOT_HOURS = 30;
-
-export const INSTANCE_STATUSES = ['active', 'stale', 'one_shot'];
-
-/**
- * SQL expression classifying a plugin_stats row. Takes exactly one bound
- * parameter: the alive cutoff as an ISO string (see aliveCutoffIso).
- * @param {string} alias table alias, e.g. 'ps'
- */
-export function instanceStatusSql(alias = 'plugin_stats') {
-  return `(CASE
-    WHEN ${alias}.last_report_at >= ? THEN 'active'
-    WHEN julianday(${alias}.last_report_at) - julianday(${alias}.installed_at) < ${ONE_SHOT_HOURS / 24} THEN 'one_shot'
-    ELSE 'stale'
-  END)`;
+export function parseStatusFilter(value) {
+  return INSTANCE_STATUSES.includes(value) || value === 'engaged' || value === 'batch' ? value : 'all';
 }
 
 /**
@@ -52,15 +30,53 @@ export function aliveCutoffIso(now = Date.now()) {
   return new Date(now - ALIVE_HOURS * 60 * 60 * 1000).toISOString();
 }
 
-/** JS mirror of instanceStatusSql, for tests and client-side use. */
-export function classifyInstance(row, now = Date.now()) {
-  const last = Date.parse(row.last_report_at);
-  if (last >= now - ALIVE_HOURS * 60 * 60 * 1000) return 'active';
-  const installed = Date.parse(row.installed_at);
-  if (Number.isFinite(installed) && last - installed < ONE_SHOT_HOURS * 60 * 60 * 1000) return 'one_shot';
-  return 'stale';
+// Bind the same cutoff twice. Retrying an install does not restart its grace period.
+export function instanceStatusSql(alias = 'plugin_stats') {
+  return `(CASE
+    WHEN ${alias}.event = 'heartbeat' THEN
+      CASE WHEN ${alias}.last_report_at >= ? THEN 'active' ELSE 'stale' END
+    WHEN COALESCE(${alias}.installed_at, ${alias}.last_report_at) >= ? THEN 'pending'
+    ELSE 'one_shot'
+  END)`;
 }
 
-export function parseStatusFilter(value) {
-  return INSTANCE_STATUSES.includes(value) ? value : 'all';
+// Count every rolling window, then propagate its size to ALL members (including
+// the earliest and latest). Do this before filtering or paging. The flag is
+// orthogonal to liveness, and never merges IDs or modifies stored reports.
+const cohort = 'PARTITION BY geo_country, geo_region, version, os_platform, node_version ORDER BY installed_ms';
+const span = BATCH_HOURS * 3600000;
+export const INSTANCE_CTE = `WITH recent AS (
+  SELECT ps.*, ${instanceStatusSql('ps')} AS status
+  FROM plugin_stats ps WHERE last_report_at >= ?
+), candidates AS (
+  SELECT instance_id, geo_country, geo_region, version, os_platform, node_version,
+         ROUND(julianday(installed_at) * 86400000) AS installed_ms
+  FROM recent
+  WHERE length(instance_id) = 36 AND julianday(installed_at) IS NOT NULL
+    AND trim(geo_country) <> '' AND trim(geo_region) <> '' AND trim(version) <> ''
+    AND trim(os_platform) <> '' AND trim(node_version) <> ''
+), starts AS (
+  SELECT *, COUNT(*) OVER (${cohort} RANGE BETWEEN CURRENT ROW AND ${span} FOLLOWING) AS size
+  FROM candidates
+), members AS (
+  SELECT instance_id, MAX(size) OVER (${cohort} RANGE BETWEEN ${span} PRECEDING AND CURRENT ROW) AS peak
+  FROM starts
+), classified AS (
+  SELECT r.*, CASE WHEN m.peak >= ${BATCH_MIN_IDS} THEN m.peak ELSE 0 END AS batch_size,
+         (r.status = 'active' AND r.active_users_7d > 0) AS engaged
+  FROM recent r LEFT JOIN members m ON m.instance_id = r.instance_id
+)`;
+
+export function instanceWindow(now = Date.now()) {
+  const cutoff = aliveCutoffIso(now);
+  return [cutoff, cutoff, new Date(now - 90 * 86400000).toISOString()];
 }
+
+export const INSTANCE_COUNTS = `
+  COUNT(*) AS instance_count,
+  COUNT(*) FILTER (WHERE status = 'active') AS active_instances,
+  COUNT(*) FILTER (WHERE status = 'pending') AS pending_instances,
+  COUNT(*) FILTER (WHERE status = 'stale') AS stale_instances,
+  COUNT(*) FILTER (WHERE status = 'one_shot') AS one_shot_instances,
+  COUNT(*) FILTER (WHERE engaged) AS engaged_instances,
+  COUNT(*) FILTER (WHERE batch_size > 0) AS suspected_batch_instances`;
